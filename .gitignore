@@ -9,3 +9,5 @@ evals/runs/
 dist/
 .env.*
 !.env.example
+.vercel
+.env*
