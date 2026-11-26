@@ -121,13 +121,28 @@ class Store:
         return str(row.id)
 
     def commit_claims(self, brand_id: str, raw_input_id: str, claims: Iterable[NewClaim], *,
-                      supersede_origin: tuple[str, str] | None = None
+                      supersede_origin: tuple[str, str] | None = None,
+                      supersede_section: str | None = None
                       ) -> tuple[list[Claim], list[str]]:
         """Insert claims + evidence, optionally superseding earlier claims from the same origin
-        (source_type, source_ref), and mark the raw input processed. One transaction."""
+        (source_type, source_ref) or every accepted claim in one section, and mark the raw input
+        processed. One transaction."""
         raw_id = uuid.UUID(raw_input_id)
         superseded: list[str] = []
         with self.sf.begin() as s:
+            if supersede_section:
+                old = s.scalars(
+                    select(ClaimRow.id).where(
+                        ClaimRow.brand_id == brand_id, ClaimRow.status == "accepted",
+                        ClaimRow.section == supersede_section,
+                    )
+                ).all()
+                if old:
+                    s.execute(
+                        update(ClaimRow).where(ClaimRow.id.in_(old))
+                        .values(status="superseded", updated_at=_now())
+                    )
+                    superseded += [str(i) for i in old]
             if supersede_origin:
                 source_type, source_ref = supersede_origin
                 old_ids = s.scalars(

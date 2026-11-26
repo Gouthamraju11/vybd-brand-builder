@@ -40,5 +40,14 @@ class Services:
 
         return get_scorer(self.settings.scorer, self.catalog, self.brain.llm)
 
+    @cached_property
+    def worker(self):
+        """Runner for serverless ticks. Imported lazily: runner depends on server."""
+        from runner.search import get_search
+        from runner.worker import Worker
+
+        return Worker(session_factory=self.session_factory, brain=self.brain,
+                      llm=get_llm("runner"), search=get_search())
+
     def instructions(self, specific: str = "") -> str:
         return f"{self.global_instructions}\n\n{specific.strip()}".strip()

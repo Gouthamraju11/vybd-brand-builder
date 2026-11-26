@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import secrets
 import uuid
 from collections.abc import Iterator
@@ -67,6 +68,51 @@ def current_user(request: Request, s: SessionDep) -> User:
 
 
 UserDep = Annotated[User, Depends(current_user)]
+
+ACT_AS_HEADER = "x-vybd-act-as"
+
+
+def _bearer(request: Request) -> str:
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    return token.strip() if scheme.lower() == "bearer" else ""
+
+
+def is_service(request: Request, svc: Services) -> bool:
+    """True when the bearer is the vybd-agent service token (timing-safe)."""
+    expected = svc.settings.service_token
+    token = _bearer(request)
+    return bool(expected and token) and hmac.compare_digest(token.encode(), expected.encode())
+
+
+def service_only(request: Request, svc: SvcDep) -> None:
+    if not is_service(request, svc):
+        raise _unauthorized("Service token required")
+
+
+ServiceDep = Annotated[None, Depends(service_only)]
+
+
+def current_actor(request: Request, s: SessionDep, svc: SvcDep) -> User:
+    """The calling user: a user token, or the service token acting as X-Vybd-Act-As."""
+    if not is_service(request, svc):
+        return current_user(request, s)
+    raw = request.headers.get(ACT_AS_HEADER, "").strip()
+    try:
+        uid = uuid.UUID(raw)
+    except ValueError:
+        raise ApiError(404, "not_found", "act-as user not found") from None
+    user = s.get(User, uid)
+    if user is None:
+        raise ApiError(404, "not_found", "act-as user not found")
+    request.state.via_service = True
+    return user
+
+
+ActorDep = Annotated[User, Depends(current_actor)]
+
+
+def via_service(request: Request) -> bool:
+    return bool(getattr(request.state, "via_service", False))
 
 
 def is_admin(user: User, svc: Services) -> bool:

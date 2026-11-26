@@ -4,6 +4,10 @@ Claiming: `SELECT … FOR UPDATE SKIP LOCKED` on app.runs for `queued` runs, or 
 whose lease expired (a crashed worker). A heartbeat thread renews the lease every minute and
 notices cancellation. After every phase the checkpoint is written; on resume, completed phases
 are skipped and their outputs reused.
+
+Serverless hosts call `run_tick(budget_s)` instead (POST /internal/tick, or
+POST /v1/runs/{id}/advance for one run): it runs phases until the time budget would be
+exceeded, checkpoints, and hands the lease back so the next tick resumes at the next phase.
 """
 
 from __future__ import annotations
@@ -35,6 +39,11 @@ log = logging.getLogger("runner.worker")
 POLL_SECONDS = float(os.environ.get("RUNNER_POLL_SECONDS", "5"))
 LEASE_SECONDS = float(os.environ.get("RUNNER_LEASE_SECONDS", "300"))
 HEARTBEAT_SECONDS = float(os.environ.get("RUNNER_HEARTBEAT_SECONDS", "60"))
+# Worst-case guess for one phase on the tick path; a phase is not started with less time left.
+PHASE_ESTIMATE_SECONDS = float(os.environ.get("RUNNER_PHASE_ESTIMATE_SECONDS", "90"))
+
+# execute() outcomes
+DONE, YIELDED, STOPPED, FAILED = "done", "yielded", "stopped", "failed"
 
 
 @dataclass
@@ -50,13 +59,14 @@ class Worker:
 
     # ---------- queue ----------
 
-    def claim(self) -> uuid.UUID | None:
+    def claim(self, run_id: uuid.UUID | None = None) -> uuid.UUID | None:
         with self.session_factory.begin() as s:
+            q = select(Run).where(or_(Run.status == "queued",
+                                      and_(Run.status == "running", Run.lease_expires_at < now())))
+            if run_id is not None:
+                q = q.where(Run.id == run_id)
             run = s.execute(
-                select(Run)
-                .where(or_(Run.status == "queued",
-                           and_(Run.status == "running", Run.lease_expires_at < now())))
-                .order_by(Run.created_at)
+                q.order_by(Run.created_at)
                 .with_for_update(skip_locked=True)
                 .limit(1)
             ).scalar_one_or_none()
@@ -77,6 +87,26 @@ class Worker:
             return False
         self.execute(run_id)
         return True
+
+    def run_tick(self, budget_s: float = 240.0, run_id: uuid.UUID | None = None) -> dict:
+        """Run claimed runs phase by phase until `budget_s` would be exceeded.
+
+        With `run_id`, only that run is advanced. Safe to call concurrently (SKIP LOCKED).
+        """
+        deadline = time.monotonic() + budget_s
+        ran, yielded = 0, 0
+        while deadline - time.monotonic() >= PHASE_ESTIMATE_SECONDS:
+            rid = self.claim(run_id)
+            if rid is None:
+                return {"ran": ran, "yielded": yielded, "budget_spent": False}
+            ran += 1
+            if self.execute(rid, deadline=deadline) == YIELDED:
+                yielded += 1
+                break
+            if run_id is not None:
+                break
+        return {"ran": ran, "yielded": yielded,
+                "budget_spent": deadline - time.monotonic() < PHASE_ESTIMATE_SECONDS}
 
     # ---------- helpers ----------
 
@@ -108,11 +138,13 @@ class Worker:
 
     # ---------- execution ----------
 
-    def execute(self, run_id: uuid.UUID) -> None:
+    def execute(self, run_id: uuid.UUID, *, deadline: float | None = None) -> str:
+        """Run the pipeline from the checkpoint. With `deadline` (time.monotonic()), stop before
+        a phase that may not fit, after at least one phase ran, and release the lease."""
         with self.session_factory() as s:
             run = s.get(Run, run_id)
             if run is None or run.status != "running":
-                return
+                return STOPPED
             brand = s.get(Brand, run.brand_id)
             ckpt = dict(run.checkpoint or {})
             budget, spent0 = dict(run.budget or {}), dict(run.spent or {})
@@ -142,6 +174,7 @@ class Worker:
         stop, cancelled = threading.Event(), threading.Event()
         hb = threading.Thread(target=self._heartbeat, args=(run_id, stop, cancelled), daemon=True)
         hb.start()
+        ran_phase = False
         try:
             for phase in self.phases:
                 if phase.name in completed:
@@ -150,9 +183,16 @@ class Worker:
                     continue
                 if cancelled.is_set() or self._status(run_id) != "running":
                     self._event(run_id, "stopped", "run no longer running; stopping")
-                    return
+                    return STOPPED
                 if ctx.stopped_by and phase.name != REPORT_PHASE:
                     continue
+                if (deadline is not None and ran_phase
+                        and deadline - time.monotonic() < PHASE_ESTIMATE_SECONDS):
+                    # Hand the run back; the next tick reclaims it at once and resumes here.
+                    self._update(run_id, lease_expires_at=now(), spent=tracker.spent)
+                    self._event(run_id, "yield", f"tick budget spent; resuming at {phase.name}",
+                                phase=phase.name)
+                    return YIELDED
                 current["phase"] = phase.name
                 self._update(run_id, current_phase=phase.name)
                 self._event(run_id, "phase_start", phase.name, phase=phase.name)
@@ -173,13 +213,16 @@ class Worker:
                 })
                 self._event(run_id, "phase_end", f"{phase.name} done", phase=phase.name,
                             proposals=len(out.proposals))
+                ran_phase = True
             self._finish(run_id, ctx, outputs, tracker)
+            return DONE
         except Exception as e:
             log.exception("run %s failed", run_id)
             self._event(run_id, "error", f"{type(e).__name__}: {e}", phase=current["phase"],
                         traceback=traceback.format_exc()[-4000:])
             self._update(run_id, status="failed", error=f"{type(e).__name__}: {e}"[:2000],
                          finished_at=now(), lease_expires_at=None, spent=tracker.spent)
+            return FAILED
         finally:
             stop.set()
 

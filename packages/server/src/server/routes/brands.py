@@ -2,14 +2,15 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from brain import BriefSection
-from server.auth import SessionDep, SvcDep, UserDep, owned_brand
+from server.auth import ActorDep, SessionDep, SvcDep, owned_brand
 from server.envelope import action, ok
 from server.errors import ApiError
-from server.models import Brand
-from server.routes.common import brief_state, next_step
+from server.fields import FieldValue, brief_fields, section_for, values_of
+from server.models import Attempt, Brand
+from server.routes.common import brief_state, latest_version, next_step, next_version
 
 router = APIRouter(prefix="/v1/brands", tags=["brands"])
 
@@ -23,7 +24,7 @@ def brand_out(b: Brand) -> dict:
 
 
 @router.post("", status_code=201)
-def create_brand(body: BrandIn, user: UserDep, s: SessionDep, svc: SvcDep) -> dict:
+def create_brand(body: BrandIn, user: ActorDep, s: SessionDep, svc: SvcDep) -> dict:
     name = body.name.strip()
     if not name:
         raise ApiError(422, "invalid_name", "Brand name is empty", field="name")
@@ -46,7 +47,7 @@ def create_brand(body: BrandIn, user: UserDep, s: SessionDep, svc: SvcDep) -> di
 
 
 @router.get("")
-def list_brands(user: UserDep, s: SessionDep) -> dict:
+def list_brands(user: ActorDep, s: SessionDep) -> dict:
     brands = s.scalars(
         select(Brand).where(Brand.owner_id == user.id).order_by(Brand.created_at)
     ).all()
@@ -66,9 +67,12 @@ def section_out(sec: BriefSection) -> dict:
 
 
 @router.get("/{brand_id}/brief")
-def get_brief(brand_id: str, user: UserDep, s: SessionDep, svc: SvcDep,
-              section: str | None = None) -> dict:
+def get_brief(brand_id: str, user: ActorDep, s: SessionDep, svc: SvcDep,
+              section: str | None = None, format: str | None = None) -> dict:
     brand = owned_brand(s, user, brand_id)
+    if format == "fields":
+        return ok({"version": latest_version(s, brand),
+                   "fields": brief_fields(svc.brain.brief(str(brand.id)))})
     state = brief_state(svc, s, brand)
     brief = state.brief
     sections = brief.sections + brief.other
@@ -91,3 +95,48 @@ def get_brief(brand_id: str, user: UserDep, s: SessionDep, svc: SvcDep,
         next_actions=[action("challenge.next")] if nxt else actions,
         progress=state.progress,
     )
+
+
+class BriefFieldsIn(BaseModel):
+    fields: dict[str, FieldValue | None] = Field(max_length=50)
+    source: str = Field(default="api", max_length=64)
+
+
+@router.put("/{brand_id}/brief/fields")
+def put_brief_fields(brand_id: str, body: BriefFieldsIn, user: ActorDep, s: SessionDep,
+                     svc: SvcDep) -> dict:
+    """Set brief sections from structured fields (vybd-agent). An empty value clears a section.
+
+    Each field replaces its section's accepted claims as written (no curator call), and stands
+    in for the matching challenge's answer so score and run eligibility follow the brief.
+    """
+    brand = owned_brand(s, user, brand_id)
+    for key in body.fields:
+        if not key or len(key) > 64 or not key.replace("_", "").isalnum():
+            raise ApiError(422, "invalid_field", f"invalid field name '{key}'", field=key)
+
+    for key, value in body.fields.items():
+        values = values_of(value)
+        svc.brain.set_section(str(brand.id), section_for(key), values, author=str(user.id),
+                              source_ref=f"fields:{key}")
+        ch = svc.catalog.get(key)
+        if ch is None:
+            continue
+        s.execute(
+            update(Attempt)
+            .where(Attempt.brand_id == brand.id, Attempt.challenge_id == ch.id,
+                   Attempt.is_current.is_(True))
+            .values(is_current=False)
+        )
+        if values:
+            s.add(Attempt(
+                brand_id=brand.id, challenge_id=ch.id, challenge_version=ch.version,
+                answer_text="\n".join(values), evidence=[], feedback={},
+                ingest_result={"source": body.source}, is_current=True,
+            ))
+
+    version = next_version(s, brand, body.fields, body.source)
+    s.commit()
+    state = brief_state(svc, s, brand, snapshot=True)
+    return ok({"version": version, "eligible": state.eligibility.eligible},
+              progress=state.progress)

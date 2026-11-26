@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from server.auth import SessionDep, SvcDep, UserDep, is_admin, owned_brand
+from server.auth import ActorDep, SessionDep, SvcDep, is_admin, owned_brand, via_service
 from server.envelope import action, ok
 from server.errors import ApiError
 from server.models import ACTIVE_RUN_STATUSES, Brand, Run, RunEvent, User, now
@@ -22,6 +23,8 @@ def run_out(r: Run, brand: Brand | None = None) -> dict:
         "id": str(r.id), "brand_id": str(r.brand_id), "status": r.status,
         "current_phase": r.current_phase, "budget": r.budget, "spent": r.spent,
         "completed_phases": (r.checkpoint or {}).get("completed_phases", []),
+        # vybd-agent's name for the same list.
+        "completed_steps": (r.checkpoint or {}).get("completed_phases", []),
         "error": r.error,
         "created_at": r.created_at.isoformat() if r.created_at else None,
         "approved_at": r.approved_at.isoformat() if r.approved_at else None,
@@ -77,7 +80,8 @@ def queue(r: Run, svc, by: str) -> None:
 
 
 @router.post("/brands/{brand_id}/runs", status_code=201)
-def submit_run(brand_id: str, user: UserDep, s: SessionDep, svc: SvcDep) -> dict:
+def submit_run(brand_id: str, request: Request, user: ActorDep, s: SessionDep,
+               svc: SvcDep) -> dict:
     brand = owned_brand(s, user, brand_id)
     state = brief_state(svc, s, brand, snapshot=True)
     if not state.eligibility.eligible:
@@ -108,6 +112,9 @@ def submit_run(brand_id: str, user: UserDep, s: SessionDep, svc: SvcDep) -> dict
               spent={}, checkpoint={"frozen": frozen, "completed_phases": [], "outputs": {}})
     if svc.settings.auto_approve_runs:
         queue(run, svc, by="auto")
+    elif via_service(request):
+        # vybd-agent already quoted, charged and approved the job on its side.
+        queue(run, svc, by="vybd-agent")
     s.add(run)
     s.flush()
     s.add(RunEvent(run_id=run.id, kind="submitted", message=f"submitted by {user.email}",
@@ -119,7 +126,7 @@ def submit_run(brand_id: str, user: UserDep, s: SessionDep, svc: SvcDep) -> dict
 
 
 @router.get("/brands/{brand_id}/runs")
-def list_brand_runs(brand_id: str, user: UserDep, s: SessionDep, svc: SvcDep) -> dict:
+def list_brand_runs(brand_id: str, user: ActorDep, s: SessionDep, svc: SvcDep) -> dict:
     """Runs for one brand, newest first (used by the UI; not in the v0 spec table)."""
     brand = owned_brand(s, user, brand_id)
     runs = s.scalars(
@@ -130,14 +137,14 @@ def list_brand_runs(brand_id: str, user: UserDep, s: SessionDep, svc: SvcDep) ->
 
 
 @router.get("/runs/{run_id}")
-def get_run(run_id: str, user: UserDep, s: SessionDep, svc: SvcDep) -> dict:
+def get_run(run_id: str, user: ActorDep, s: SessionDep, svc: SvcDep) -> dict:
     r, brand = visible_run(s, user, svc, run_id)
     return ok({"run": run_out(r, brand)}, instructions=status_guidance(r),
               next_actions=run_actions(r))
 
 
 @router.get("/runs/{run_id}/events")
-def get_events(run_id: str, user: UserDep, s: SessionDep, svc: SvcDep,
+def get_events(run_id: str, user: ActorDep, s: SessionDep, svc: SvcDep,
                limit: int = 200) -> dict:
     r, _ = visible_run(s, user, svc, run_id)
     events = s.scalars(
@@ -152,10 +159,30 @@ def get_events(run_id: str, user: UserDep, s: SessionDep, svc: SvcDep,
 
 
 @router.get("/runs/{run_id}/report")
-def get_report(run_id: str, user: UserDep, s: SessionDep, svc: SvcDep) -> dict:
+def get_report(run_id: str, user: ActorDep, s: SessionDep, svc: SvcDep) -> dict:
     r, _ = visible_run(s, user, svc, run_id)
     if not r.report_md:
         raise ApiError(409, "report_not_ready", f"No report yet (run is {r.status}).",
                        instructions=status_guidance(r), next_actions=run_actions(r))
     return ok({"run_id": str(r.id), "status": r.status, "report_md": r.report_md},
               instructions=status_guidance(r), next_actions=run_actions(r))
+
+
+MAX_ADVANCE_SECONDS = 200.0
+
+
+@router.post("/runs/{run_id}/advance")
+async def advance_run(run_id: str, user: ActorDep, s: SessionDep, svc: SvcDep,
+                      budget_s: float = 180.0) -> dict:
+    """Run this run's next phases for up to `budget_s` seconds, then return its state.
+
+    Lets a caller on a serverless host (vybd-agent) drive its own run between cron ticks.
+    A no-op when the run is finished or another worker holds it.
+    """
+    r, brand = visible_run(s, user, svc, run_id)
+    budget = max(1.0, min(budget_s, MAX_ADVANCE_SECONDS))
+    s.commit()  # end the read transaction; the worker uses its own sessions
+    await run_in_threadpool(svc.worker.run_tick, budget, r.id)
+    s.refresh(r)
+    return ok({"run": run_out(r, brand)}, instructions=status_guidance(r),
+              next_actions=run_actions(r))

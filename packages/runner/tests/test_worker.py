@@ -207,3 +207,73 @@ def test_cancelled_before_execute_does_nothing(session_factory, brain, queued_ru
         s.get(Run, rid).status = "cancelled"
     worker.execute(rid)
     assert _run(session_factory, rid).checkpoint["completed_phases"] == []
+
+
+# ---------- serverless tick ----------
+
+class Clock:
+    """Stands in for time.monotonic; each phase "takes" `step` seconds."""
+
+    def __init__(self, step: float):
+        self.t, self.step = 0.0, step
+
+    def __call__(self) -> float:
+        return self.t
+
+
+class Timed:
+    def __init__(self, inner, clock: Clock):
+        self.inner, self.name, self.clock = inner, inner.name, clock
+
+    def run(self, ctx) -> PhaseOutput:
+        self.clock.t += self.clock.step
+        return self.inner.run(ctx)
+
+
+@pytest.mark.db
+def test_tick_yields_and_resumes_across_ticks(session_factory, brain, queued_run,
+                                              monkeypatch) -> None:
+    import runner.worker as w
+
+    clock = Clock(step=60)
+    monkeypatch.setattr(w.time, "monotonic", clock)
+    monkeypatch.setattr(w, "PHASE_ESTIMATE_SECONDS", 90)
+    rid = queued_run()
+    worker = make_worker(session_factory, brain,
+                         phases=[Timed(p, clock) for p in default_pipeline()])
+
+    ticks = []
+    for _ in range(5):
+        ticks.append(worker.run_tick(150, run_id=rid))
+        if _run(session_factory, rid).status == "completed":
+            break
+    run = _run(session_factory, rid)
+    assert run.status == "completed", run.error
+    # 150s budget, 60s phases, 90s estimate: two phases per tick, then hand back.
+    assert [t["yielded"] for t in ticks] == [1, 1, 0]
+    assert run.checkpoint["completed_phases"] == [p.name for p in default_pipeline()]
+    events = _events(session_factory, rid)
+    assert [e.phase for e in events if e.kind == "yield"] == ["customer_insight", "focus_plan"]
+    assert [e.kind for e in events].count("phase_start") == 6
+
+
+@pytest.mark.db
+def test_yielded_run_is_reclaimable_at_once(session_factory, brain, queued_run,
+                                            monkeypatch) -> None:
+    import runner.worker as w
+
+    clock = Clock(step=100)
+    monkeypatch.setattr(w.time, "monotonic", clock)
+    monkeypatch.setattr(w, "PHASE_ESTIMATE_SECONDS", 90)
+    rid = queued_run()
+    worker = make_worker(session_factory, brain,
+                         phases=[Timed(p, clock) for p in default_pipeline()])
+    assert worker.run_tick(150, run_id=rid)["yielded"] == 1
+    run = _run(session_factory, rid)
+    assert run.status == "running" and run.lease_expires_at <= now()
+    assert worker.claim(rid) == rid
+
+
+def test_tick_with_too_little_budget_claims_nothing(session_factory, brain) -> None:
+    worker = make_worker(session_factory, brain)
+    assert worker.run_tick(10) == {"ran": 0, "yielded": 0, "budget_spent": True}

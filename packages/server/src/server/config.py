@@ -29,6 +29,10 @@ class Settings:
     auto_approve_runs: bool = field(default_factory=lambda: _bool("AUTO_APPROVE_RUNS"))
     scorer: str = field(default_factory=lambda: os.environ.get("SCORER", "completeness_v0"))
     run_budget: dict = field(default_factory=lambda: default_run_budget())
+    # vybd-agent calls with this bearer plus X-Vybd-Act-As (empty disables service auth).
+    service_token: str = field(default_factory=lambda: os.environ.get("BUILDER_SERVICE_TOKEN", ""))
+    # Cron / serverless tick (POST /internal/tick). Empty disables the endpoint.
+    cron_secret: str = field(default_factory=lambda: os.environ.get("CRON_SECRET", ""))
 
 
 def default_run_budget() -> dict:

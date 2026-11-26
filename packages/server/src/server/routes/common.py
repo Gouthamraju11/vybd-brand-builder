@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from brain import BriefView, Claim
 from server.challenges import Challenge
 from server.envelope import NextAction, Progress, action
-from server.models import Attempt, Brand, ScoreSnapshot
+from server.models import Attempt, Brand, BriefVersion, ScoreSnapshot
 from server.scoring import Eligibility, ScoreResult
 from server.services import Services
 
@@ -50,6 +50,19 @@ def brief_state(svc: Services, s: Session, brand: Brand, *, snapshot: bool = Fal
                           est_minutes_left=p["est_minutes_left"], score=result.total,
                           eligible=elig.eligible),
     )
+
+
+def latest_version(s: Session, brand: Brand) -> int:
+    v = s.scalar(select(func.max(BriefVersion.version)).where(BriefVersion.brand_id == brand.id))
+    return int(v or 0)
+
+
+def next_version(s: Session, brand: Brand, fields: dict, source: str) -> int:
+    """Record a structured brief write; returns its version (1, 2, ...). Caller commits."""
+    version = latest_version(s, brand) + 1
+    s.add(BriefVersion(brand_id=brand.id, version=version, fields=fields, source=source[:64]))
+    s.flush()
+    return version
 
 
 def claim_summary(c: Claim) -> dict:

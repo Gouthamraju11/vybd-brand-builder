@@ -10,7 +10,18 @@ from fastapi.responses import HTMLResponse
 from server import db, errors
 from server.config import Settings
 from server.envelope import action, ok
-from server.routes import admin, auth, brands, challenges, notes, proposals, runs, score
+from server.routes import (
+    admin,
+    auth,
+    brands,
+    challenges,
+    internal,
+    notes,
+    proposals,
+    runs,
+    score,
+    service,
+)
 from server.services import Services
 
 VERSION = "0.0.0"
@@ -40,7 +51,7 @@ def create_app(settings: Settings | None = None, services: Services | None = Non
         return HTMLResponse(UI_FILE.read_text())
 
     for r in (auth.router, brands.router, challenges.router, notes.router, score.router,
-              runs.router, proposals.router, admin.router):
+              runs.router, proposals.router, admin.router, service.router, internal.router):
         app.include_router(r)
     return app
 

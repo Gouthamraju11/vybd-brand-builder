@@ -79,6 +79,30 @@ class BrandBrain:
             output_tokens=llm_result.output_tokens,
         )
 
+    def set_section(self, brand_id: str, section: str, values: list[str], *, author: str,
+                    source_ref: str | None = None) -> IngestResult:
+        """Replace a section's accepted claims with `values`, one claim each, as written.
+
+        No curator call: the caller already holds structured fields (the vybd-agent brief).
+        Only embeddings are computed. Empty `values` clears the section.
+        """
+        values = [v.strip() for v in values if v and v.strip()]
+        content = "\n".join(values) or f"(cleared {section})"
+        raw_id = self.store.add_raw_input(
+            brand_id, content=content, source_type="import", author=author,
+            section_hint=section, source_ref=source_ref,
+        )
+        vectors = self.embedder.embed(values) if values else []
+        new = [
+            NewClaim(text=v, section=section, kind="fact", confidence=1.0, excerpt=v[:500],
+                     embedding=vec, authority="user")
+            for v, vec in zip(values, vectors, strict=True)
+        ]
+        claims, superseded = self.store.commit_claims(
+            brand_id, raw_id, new, supersede_section=section
+        )
+        return IngestResult(raw_input_id=raw_id, claims=claims, superseded_claim_ids=superseded)
+
     # --- reading ---
     def brief(self, brand_id: str) -> BriefView:
         return build_brief(brand_id, self.store.claims(brand_id))

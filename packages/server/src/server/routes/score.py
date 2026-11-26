@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 
-from server.auth import SessionDep, SvcDep, UserDep, owned_brand
+from server.auth import ActorDep, SessionDep, SvcDep, owned_brand
 from server.envelope import action, ok
 from server.routes.common import brief_state, next_step
 
@@ -10,7 +10,7 @@ router = APIRouter(prefix="/v1/brands/{brand_id}/score", tags=["score"])
 
 
 @router.get("")
-def get_score(brand_id: str, user: UserDep, s: SessionDep, svc: SvcDep) -> dict:
+def get_score(brand_id: str, user: ActorDep, s: SessionDep, svc: SvcDep) -> dict:
     brand = owned_brand(s, user, brand_id)
     state = brief_state(svc, s, brand, snapshot=True)
     _, guidance, actions = next_step(svc, state)

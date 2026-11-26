@@ -4,9 +4,10 @@ from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
 from brain import Proposal
-from server.auth import SessionDep, SvcDep, UserDep, owned_brand
+from server.auth import ActorDep, SessionDep, SvcDep, owned_brand
 from server.envelope import action, ok
 from server.errors import ApiError
+from server.fields import field_for
 
 router = APIRouter(prefix="/v1/brands/{brand_id}/proposals", tags=["proposals"])
 
@@ -16,11 +17,15 @@ class RejectIn(BaseModel):
 
 
 def proposal_out(p: Proposal) -> dict:
-    return p.model_dump(mode="json")
+    out = p.model_dump(mode="json")
+    # vybd-agent reads a field name and a value; the brain calls them section and text.
+    out["field"] = field_for(p.section)
+    out["value"] = p.text
+    return out
 
 
 @router.get("")
-def list_proposals(brand_id: str, user: UserDep, s: SessionDep, svc: SvcDep,
+def list_proposals(brand_id: str, user: ActorDep, s: SessionDep, svc: SvcDep,
                    status: str = "pending") -> dict:
     brand = owned_brand(s, user, brand_id)
     if status not in ("pending", "accepted", "rejected", "all"):
@@ -51,7 +56,7 @@ def _remaining(svc, brand_id: str) -> tuple[str, list]:
 
 
 @router.post("/{proposal_id}/accept")
-def accept(brand_id: str, proposal_id: str, user: UserDep, s: SessionDep, svc: SvcDep) -> dict:
+def accept(brand_id: str, proposal_id: str, user: ActorDep, s: SessionDep, svc: SvcDep) -> dict:
     brand = owned_brand(s, user, brand_id)
     claim = svc.brain.accept_proposal(str(brand.id), proposal_id, by=str(user.id))
     msg, actions = _remaining(svc, str(brand.id))
@@ -61,7 +66,7 @@ def accept(brand_id: str, proposal_id: str, user: UserDep, s: SessionDep, svc: S
 
 
 @router.post("/{proposal_id}/reject")
-def reject(brand_id: str, proposal_id: str, body: RejectIn, user: UserDep, s: SessionDep,
+def reject(brand_id: str, proposal_id: str, body: RejectIn, user: ActorDep, s: SessionDep,
            svc: SvcDep) -> dict:
     brand = owned_brand(s, user, brand_id)
     svc.brain.reject_proposal(str(brand.id), proposal_id, by=str(user.id),

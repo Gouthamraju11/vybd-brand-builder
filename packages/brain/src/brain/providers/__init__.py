@@ -65,6 +65,9 @@ def get_llm(role: str | None = None) -> LLMProvider:
             allow_paid=_allow_paid(),
             min_max_tokens=int(_role_env(role, "LLM_MIN_MAX_TOKENS", "4000")),
             reasoning_effort=_role_env(role, "LLM_REASONING_EFFORT") or None,
+            # Serverless ticks need short calls (RUNNER_LLM_TIMEOUT_S=60, RUNNER_LLM_MAX_RETRIES=1).
+            timeout=float(_role_env(role, "LLM_TIMEOUT_S", "180")),
+            max_retries=int(_role_env(role, "LLM_MAX_RETRIES", "4")),
         )
     raise ValueError(f"Unknown LLM_PROVIDER={provider!r}. Valid: 'fake', 'openai_compat'.")
 

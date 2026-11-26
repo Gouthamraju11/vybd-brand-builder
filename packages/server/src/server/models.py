@@ -1,6 +1,6 @@
 """SQLAlchemy models for the `app` schema.
 
-users, api_tokens, brands, attempts, score_snapshots, runs, run_events.
+users, api_tokens, brands, attempts, score_snapshots, runs, run_events, brief_versions.
 """
 
 from __future__ import annotations
@@ -9,7 +9,18 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, MetaData, String, Text
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    MetaData,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -125,3 +136,19 @@ class RunEvent(Base):
     tokens: Mapped[int] = mapped_column(Integer, default=0)
     cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
     created_at: Mapped[datetime] = _created()
+
+
+class BriefVersion(Base):
+    """One row per structured brief write (PUT /brief/fields). `version` counts up per brand."""
+
+    __tablename__ = "brief_versions"
+    id: Mapped[uuid.UUID] = _pk()
+    brand_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("brands.id"))
+    version: Mapped[int] = mapped_column(Integer)
+    fields: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    source: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = _created()
+
+    __table_args__ = (
+        UniqueConstraint("brand_id", "version", name="uq_brief_versions_brand_version"),
+    )
