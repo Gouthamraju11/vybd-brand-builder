@@ -274,6 +274,21 @@ def test_yielded_run_is_reclaimable_at_once(session_factory, brain, queued_run,
     assert worker.claim(rid) == rid
 
 
-def test_tick_with_too_little_budget_claims_nothing(session_factory, brain) -> None:
+def test_tick_with_no_budget_claims_nothing(session_factory, brain) -> None:
     worker = make_worker(session_factory, brain)
-    assert worker.run_tick(10) == {"ran": 0, "yielded": 0, "budget_spent": True}
+    assert worker.run_tick(0) == {"ran": 0, "yielded": 0, "budget_spent": True}
+
+
+@pytest.mark.db
+def test_small_budget_still_runs_one_phase(session_factory, brain, queued_run,
+                                           monkeypatch) -> None:
+    import runner.worker as w
+
+    clock = Clock(step=60)
+    monkeypatch.setattr(w.time, "monotonic", clock)
+    monkeypatch.setattr(w, "PHASE_ESTIMATE_SECONDS", 90)
+    rid = queued_run()
+    worker = make_worker(session_factory, brain,
+                         phases=[Timed(p, clock) for p in default_pipeline()])
+    assert worker.run_tick(30, run_id=rid)["yielded"] == 1
+    assert _run(session_factory, rid).checkpoint["completed_phases"] == ["understand"]

@@ -91,11 +91,13 @@ class Worker:
     def run_tick(self, budget_s: float = 240.0, run_id: uuid.UUID | None = None) -> dict:
         """Run claimed runs phase by phase until `budget_s` would be exceeded.
 
-        With `run_id`, only that run is advanced. Safe to call concurrently (SKIP LOCKED).
+        Any positive budget runs at least one phase; later phases start only with
+        PHASE_ESTIMATE_SECONDS left. With `run_id`, only that run is advanced. Safe to call
+        concurrently (SKIP LOCKED).
         """
         deadline = time.monotonic() + budget_s
         ran, yielded = 0, 0
-        while deadline - time.monotonic() >= PHASE_ESTIMATE_SECONDS:
+        while (budget_s > 0 and ran == 0) or deadline - time.monotonic() >= PHASE_ESTIMATE_SECONDS:
             rid = self.claim(run_id)
             if rid is None:
                 return {"ran": ran, "yielded": yielded, "budget_spent": False}

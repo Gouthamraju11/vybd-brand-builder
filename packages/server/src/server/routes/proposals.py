@@ -8,6 +8,7 @@ from server.auth import ActorDep, SessionDep, SvcDep, owned_brand
 from server.envelope import action, ok
 from server.errors import ApiError
 from server.fields import field_for
+from server.routes.common import next_version
 
 router = APIRouter(prefix="/v1/brands/{brand_id}/proposals", tags=["proposals"])
 
@@ -59,6 +60,9 @@ def _remaining(svc, brand_id: str) -> tuple[str, list]:
 def accept(brand_id: str, proposal_id: str, user: ActorDep, s: SessionDep, svc: SvcDep) -> dict:
     brand = owned_brand(s, user, brand_id)
     claim = svc.brain.accept_proposal(str(brand.id), proposal_id, by=str(user.id))
+    # The brief changed: bump its version so vybd-agent's cache notices.
+    next_version(s, brand, {field_for(claim.section): claim.text}, "proposal")
+    s.commit()
     msg, actions = _remaining(svc, str(brand.id))
     return ok({"proposal_id": proposal_id, "claim": {"id": claim.id, "text": claim.text,
                                                       "section": claim.section}},

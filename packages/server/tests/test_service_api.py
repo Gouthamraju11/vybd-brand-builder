@@ -156,6 +156,12 @@ def test_full_fields_make_brief_eligible_then_run_via_service(svc_client, actor)
                          for p in items)
     assert all(p["field"] != "product" and p["field"] != "price" for p in items)
 
+    before = svc_client.get(f"/v1/brands/{bid}/brief?format=fields", headers=h).json()["data"]
+    r = svc_client.post(f"/v1/brands/{bid}/proposals/{items[0]['id']}/accept", headers=h)
+    assert r.status_code == 200, r.text
+    after = svc_client.get(f"/v1/brands/{bid}/brief?format=fields", headers=h).json()["data"]
+    assert after["version"] == before["version"] + 1
+
 
 @pytest.mark.db
 def test_other_users_brand_is_hidden_from_act_as(svc_client, actor) -> None:
