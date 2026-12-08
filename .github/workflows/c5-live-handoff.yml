@@ -1,0 +1,74 @@
+name: C5 live ownership handoff
+on:
+  push:
+    branches: [c5-live-handoff-smoke]
+permissions:
+  contents: read
+jobs:
+  handoff:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      database:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: smoke
+          POSTGRES_PASSWORD: smoke
+          POSTGRES_DB: c5_builder
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U smoke -d c5_builder"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+    env:
+      BUILDER_SERVICE_TOKEN: c5-ephemeral-runner-token
+      AUTH_SECRET: c5-ephemeral-runner-auth-secret
+      APP_URL: http://127.0.0.1:3000
+      BUILDER_API_URL: http://127.0.0.1:8000
+      LLM_PROVIDER: fake
+      EMBED_PROVIDER: fake
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: builder
+      - uses: actions/checkout@v4
+        with:
+          repository: vybd-commerce/vybd-agent
+          ref: c546e3f122cc995783a99036baa293d1d81a386c
+          path: agent
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: agent/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install and migrate Builder
+        working-directory: builder
+        env:
+          DATABASE_URL: postgresql+psycopg://smoke:smoke@127.0.0.1:5432/c5_builder
+        run: |
+          uv python install 3.12
+          uv sync --locked
+          make migrate
+          uv run python -c 'import psycopg; c=psycopg.connect("postgresql://smoke:smoke@127.0.0.1:5432/postgres", autocommit=True); c.execute("CREATE DATABASE c5_agent")'
+      - name: Install and migrate Agent
+        working-directory: agent
+        env:
+          DATABASE_URL: postgres://smoke:smoke@127.0.0.1:5432/c5_agent
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm db:migrate
+      - name: Run a linked-brand handoff over HTTP
+        run: |
+          cd builder
+          DATABASE_URL=postgresql+psycopg://smoke:smoke@127.0.0.1:5432/c5_builder uv run uvicorn server.main:app --host 127.0.0.1 --port 8000 > "${RUNNER_TEMP}/builder.log" 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          curl --fail --silent --show-error --retry 20 --retry-delay 1 --retry-connrefused http://127.0.0.1:8000/readyz
+          cp .github/c5-live-handoff.ts ../agent/c5-live-handoff.ts
+          cd ../agent
+          DATABASE_URL=postgres://smoke:smoke@127.0.0.1:5432/c5_agent pnpm exec tsx c5-live-handoff.ts
+      - name: Builder server log
+        if: failure()
+        run: cat "${RUNNER_TEMP}/builder.log"
