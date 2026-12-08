@@ -34,7 +34,9 @@ async function main() {
   const run = await api.submitRun(original.actAs, original.builderBrandId);
   await assert.rejects(transferBrandOwnership(owner, brand.id, recipient.userId), /unavailable/);
   assert.equal((await getBrand(owner, brand.id)).ownerId, owner.userId);
-  assert.equal((await api.getBrief(original.actAs, original.builderBrandId)).version, saved.version);
+  const before = await api.getBrief(original.actAs, original.builderBrandId);
+  assert.equal(before.version, saved.version);
+  assert.equal(before.fields.oneLiner, fields.oneLiner);
   console.log("PASS: linked transfer defaults off while existing Builder brief and research calls work.");
 
   process.env.BUILDER_OWNERSHIP_TRANSFER = "1";
@@ -73,7 +75,7 @@ async function main() {
   assert.equal(updated.builderOwnerTransferId, pending.pendingBuilderOwnership?.id);
   assert.equal(original.builderBrandId, next.builderBrandId);
   assert.notEqual(original.actAs, next.actAs);
-  assert.deepEqual(await api.getBrief(next.actAs, next.builderBrandId), { version: saved.version, fields });
+  assert.deepEqual(await api.getBrief(next.actAs, next.builderBrandId), before);
   assert.equal((await api.getRun(next.actAs, run.id)).id, run.id);
   await assert.rejects(api.getRun(original.actAs, run.id), { status: 404 });
   const members = await listMembers(brand.id);
