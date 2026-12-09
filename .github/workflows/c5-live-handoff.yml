@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: vybd-commerce/vybd-agent
-          ref: c546e3f122cc995783a99036baa293d1d81a386c
+          ref: c928d6e43cdd8b15eefd44eada6cc6e8122e4183
           path: agent
           persist-credentials: false
       - uses: astral-sh/setup-uv@v6

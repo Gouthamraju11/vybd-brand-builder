@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
 import { db, listenSql, schema, sql } from "@/db";
 import { builder } from "@/lib/builder/client";
 import { createBrand, getBrand, leaveBrand, listMembers, transferBrandOwnership } from "@/lib/services/brands";
@@ -86,6 +88,18 @@ async function main() {
   assert.equal((await getBrand(owner, control.id)).ownerId, owner.userId);
   assert.deepEqual(await api.getBrief(controlLink.actAs, controlLink.builderBrandId), { version: 0, fields: {} });
   console.log("PASS: same Builder brand, brief version, and research run; both owner records agree; control brand remains accessible.");
+
+  const controlInvite = await getOrCreateInvite(owner, control.id);
+  await acceptInvite(recipient, controlInvite.token);
+  await db.update(schema.brands).set({ builderOwnerTransferId: randomUUID() }).where(eq(schema.brands.id, control.id));
+  await assert.rejects(transferBrandOwnership(owner, control.id, recipient.userId), /rejected the ownership transfer/);
+  const rejected = await getBrand(owner, control.id);
+  assert.equal(rejected.ownerId, owner.userId);
+  assert.equal(rejected.pendingBuilderOwnership, null);
+  const linkAfterRejection = await ensureBuilderBrand(control.id);
+  assert.equal(await api.putBrief(linkAfterRejection.actAs, linkAfterRejection.builderBrandId, fields, "chat").then((brief) => brief.version), 1);
+  await leaveBrand(recipient, control.id);
+  console.log("PASS: a real Builder 409 clears the pending handoff and allows brief writes and member departure.");
 }
 
 main().catch((err) => {
