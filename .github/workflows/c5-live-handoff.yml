@@ -33,8 +33,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: vybd-commerce/vybd-agent
-          ref: c928d6e43cdd8b15eefd44eada6cc6e8122e4183
+          ref: 215b3d6d60d03d66d0ff49b6b0c8a273b0856739
           path: agent
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: vybd-commerce/vybd-agent
+          ref: c28eacd51e8aaeb2a826d57c2c8827eabaf4f17a
+          path: agent-base
+          sparse-checkout: drizzle
           persist-credentials: false
       - uses: astral-sh/setup-uv@v6
       - uses: pnpm/action-setup@v4
@@ -58,6 +65,11 @@ jobs:
           DATABASE_URL: postgres://smoke:smoke@127.0.0.1:5432/c5_agent
         run: |
           pnpm install --frozen-lockfile
+          mv drizzle "${RUNNER_TEMP}/c5-drizzle"
+          cp -R ../agent-base/drizzle drizzle
+          pnpm db:migrate
+          mv drizzle "${RUNNER_TEMP}/base-drizzle"
+          mv "${RUNNER_TEMP}/c5-drizzle" drizzle
           pnpm db:migrate
       - name: Run a linked-brand handoff over HTTP
         run: |
